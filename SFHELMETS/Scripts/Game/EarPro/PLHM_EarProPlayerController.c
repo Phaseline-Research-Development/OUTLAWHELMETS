@@ -1,7 +1,10 @@
 // Phaseline Helmets - ear-pro requests (owner client -> server, server -> owner hand proxy), keybinds and radial menu.
-//   [  (PLHM_EarProStow, click)  stow / deploy both cups
-//   ]  (PLHM_EarProVent, click)  vent / close both cups
-//   \  (PLHM_EarProMenu, hold)   radial: each cup on its own (stow / deploy, vent / close), both cups
+//   [  (PLHM_EarProStow, click)  stow / deploy both cups              gamepad: unbound (bind it in Settings)
+//   ]  (PLHM_EarProVent, click)  vent / close both cups               gamepad: unbound (bind it in Settings)
+//   \  (PLHM_EarProMenu)         radial: each cup on its own + both   gamepad: LB + L3
+// Keyboard: hold \, point with the mouse, release (or left click) to pick.
+// Gamepad / console: LB + L3 opens it, right stick points, RT picks, B (or LB + L3 again) closes - like the
+// vanilla VON menu and the Phaseline NVG radial.
 // Rebindable under Settings > Controls > Phaseline. Every request is validated on the server.
 
 //! radial controller driving the shared (global) radial menu, configured in code
@@ -9,14 +12,38 @@ class PLHM_EarProRadialController : SCR_RadialMenuController
 {
 	void PLHM_EarProRadialController()
 	{
-		m_RMControls = new SCR_SelectionMenuControllerInputs();
-		m_RMControls.m_sOpenAction = "PLHM_EarProMenu";
-		m_RMControls.m_bCloseOnReleaseOpen = true;
-		m_RMControls.m_bPerformOnClose = true;
-		m_RMControls.m_bCloseOnPerform = true;
-		m_RMControls.m_bOpenInRoot = true;
-		m_RMControls.m_bShowWhileUnconcious = false;
+		// The global radial menu casts these to SCR_RadialMenuControllerInputs and reads its fields unchecked
+		// (quick actions, stick, centre deselect), so it MUST be that class - the plain selection-menu inputs gave
+		// "NULL pointer ... m_bUseQuickActions" in SCR_RadialMenu and the menu never selected anything (1.0.15).
+		// Created with new, so no attribute defaults apply: every field is set here.
+		SCR_RadialMenuControllerInputs c = new SCR_RadialMenuControllerInputs();
+		c.m_sOpenAction = "PLHM_EarProMenu";
+		c.m_sControllerContext = "";
+		c.m_sToggleActionAlternative = "";
+		c.m_bCloseOnReleaseOpen = true;
+		c.m_bPerformOnClose = true;
+		c.m_bCloseOnPerform = true;
+		c.m_bOpenInRoot = true;
+		c.m_bPreventEmptyMenuOpen = true;
+		c.m_bShowWhileUnconcious = false;
+		c.m_bUseRightStick = true;
+		c.m_bDeselectInCenter = true;
+		c.m_bUseLargeSize = false;
+		c.m_fCustomSize = -1;
+		c.m_bShowCrosshair = false;
+		c.m_bShowInnerBackground = true;
+		c.m_bUseQuickActions = false;
+		m_RMControls = c;
 		m_Data = new SCR_SelectionMenuData();
+		// [Attribute("1")] m_sEnableControl is false when built with new -> OnInputOpen() returned before Open()
+		SetEnableControl(true);
+	}
+
+	//! keyboard + mouse: hold to open, release picks. Gamepad: toggle (open, stick, RT picks, B closes)
+	void PLHM_SetHoldMode(bool hold)
+	{
+		m_RMControls.m_bCloseOnReleaseOpen = hold;
+		m_RMControls.m_bPerformOnClose = hold;
 	}
 }
 
@@ -123,27 +150,37 @@ modded class SCR_PlayerController
 	//------------------------------------------------------------------------------------------------ radial
 	protected void PLHM_OnMenuKey()
 	{
-		PLHM_EarProComponent ep = PLHM_MyEarPro();
-		if (!ep || !m_PLHMRadial)
+		if (!m_PLHMRadial)
 			return;
-		if (m_PLHMRadial.IsMenuOpen())
+		// same key again closes it (gamepad toggle)
+		if (m_PLHMRadial.HasControl() && m_PLHMRadial.IsMenuOpen())
 		{
 			m_PLHMRadial.CloseMenu();
 			return;
 		}
-		SCR_RadialMenu menu = SCR_RadialMenu.GlobalRadialMenu();
-		if (!menu)
+		PLHM_EarProComponent ep = PLHM_MyEarPro();
+		if (!ep)
 			return;
-		m_PLHMRadial.Control(this, menu);
+		SCR_RadialMenu menu = SCR_RadialMenu.GlobalRadialMenu();
+		if (!menu || menu.IsOpened())
+			return;
+		m_PLHMRadial.PLHM_SetHoldMode(GetGame().GetInputManager().IsUsingMouseAndKeyboard());
+		if (!m_PLHMRadial.HasControl())
+			m_PLHMRadial.Control(this, menu);
 		PLHM_FillRadial(menu, ep);
 		m_PLHMRadial.OnInputOpen();
 	}
 
 	protected void PLHM_OnRadialTakeControl(SCR_RadialMenuController controller)
 	{
+		if (m_PLHMMenu)
+			m_PLHMMenu.GetOnPerform().Remove(PLHM_OnRadialPerform);
 		m_PLHMMenu = controller.GetRadialMenu();
 		if (m_PLHMMenu)
+		{
+			m_PLHMMenu.GetOnPerform().Remove(PLHM_OnRadialPerform);
 			m_PLHMMenu.GetOnPerform().Insert(PLHM_OnRadialPerform);
+		}
 	}
 
 	protected void PLHM_OnRadialLostControl(SCR_RadialMenuController controller, bool hasControl)

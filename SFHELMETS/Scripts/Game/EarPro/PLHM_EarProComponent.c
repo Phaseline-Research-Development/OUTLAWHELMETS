@@ -77,7 +77,8 @@ class PLHM_EarProComponent : ScriptComponent
 	protected int m_iAnimVentSrc;
 	protected float m_fBusyUntil;		// server
 	protected InventoryItemComponent m_Item;
-	protected InventoryItemComponent m_ParentItem;
+	protected ref array<InventoryItemComponent> m_aWatched = {};	// the helmet (and anything carrying it) up to the character
+	protected bool m_bGuarding;
 
 	//------------------------------------------------------------------------------------------------ state
 	static int GetSideState(int packed, int side)
@@ -243,7 +244,11 @@ class PLHM_EarProComponent : ScriptComponent
 		if (m_Item)
 			m_Item.m_OnParentSlotChangedInvoker.Insert(OnParentSlotChanged);
 		if (!System.IsConsoleApp())
+		{
 			GetGame().GetCallqueue().CallLater(OnRplState, 250, false);
+			// spawned already in a helmet slot (loadouts, arsenal preview): the slot event may come before the visual
+			GetGame().GetCallqueue().CallLater(Refresh, 1000, false, 2);
+		}
 	}
 
 	override void OnDelete(IEntity owner)
@@ -251,36 +256,97 @@ class PLHM_EarProComponent : ScriptComponent
 		GetGame().GetCallqueue().Remove(Tick);
 		GetGame().GetCallqueue().Remove(OnRplState);
 		GetGame().GetCallqueue().Remove(ApplyState);
+		GetGame().GetCallqueue().Remove(Refresh);
+		GetGame().GetCallqueue().Remove(Guard);
 		if (m_Item)
 			m_Item.m_OnParentSlotChangedInvoker.Remove(OnParentSlotChanged);
-		if (m_ParentItem)
-			m_ParentItem.m_OnParentSlotChangedInvoker.Remove(OnParentSlotChanged);
+		UnwatchAncestors();
+	}
+
+	//! Fitting anything else to the helmet (a ZAP, an NVG) makes the clothing system rebuild the worn visual on the
+	//! parent's skeleton without any slot event for us; at rest the deployed pose IS the bind pose, so this only shows
+	//! when a cup is vented / stowed (it would drop back). While worn with a cup out of the deployed pose: re-check 1x/s.
+	protected void UpdateGuard()
+	{
+		bool want = !System.IsConsoleApp() && m_iState != 0 && GetWearer() != null;
+		if (want == m_bGuarding)
+			return;
+		m_bGuarding = want;
+		if (want)
+			GetGame().GetCallqueue().CallLater(Guard, 1000, true);
+		else
+			GetGame().GetCallqueue().Remove(Guard);
+	}
+
+	protected void Guard()
+	{
+		IEntity o = GetOwner();
+		if (!o || o.IsDeleted())
+			return;
+		if (!m_bTicking && o.GetVObject() && (o.SetVComponentFlags(0) & VCFlags.INHERIT_PARENT_SKELETON) != 0)
+			ApplyState();
+		UpdateGuard();
 	}
 
 	protected void OnParentSlotChanged(InventoryStorageSlot oldSlot, InventoryStorageSlot newSlot)
 	{
 		if (System.IsConsoleApp())
 			return;
-		// the worn visual is (re)created by the loadout after the slot change: rebind and re-pose shortly after
+		// the worn visual is (re)created by the loadout after the slot change (ours or the helmet's): rebind and re-pose
+		// over the next moments - the loadout may rebuild it a few frames later than the event
 		m_mRest = null;
-		WatchParentItem();
-		GetGame().GetCallqueue().Remove(ApplyState);
-		GetGame().GetCallqueue().CallLater(ApplyState, 200, false);
+		WatchAncestors();
+		GetGame().GetCallqueue().Remove(Refresh);
+		GetGame().GetCallqueue().CallLater(Refresh, 100, false, 0);
 	}
 
-	//! the helmet carrying the ear-pro can be unequipped / re-equipped without the ear-pro's own slot changing
-	protected void WatchParentItem()
+	protected void Refresh(int n)
 	{
-		if (m_ParentItem)
-			m_ParentItem.m_OnParentSlotChangedInvoker.Remove(OnParentSlotChanged);
-		m_ParentItem = null;
-		IEntity p = GetOwner().GetParent();
-		if (p && !ChimeraCharacter.Cast(p))
+		if (!GetOwner() || GetOwner().IsDeleted())
+			return;
+		ApplyState();
+		int next = 0;
+		if (n == 0)
+			next = 250;
+		else if (n == 1)
+			next = 700;
+		else if (n == 2)
+			next = 1500;
+		if (next > 0)
+			GetGame().GetCallqueue().CallLater(Refresh, next, false, n + 1);
+	}
+
+	//! 1.0.15 fix: the ear-pro hangs on the Head pivot, so its HIERARCHY parent is the character, not the helmet - the old
+	//! hierarchy-parent watch never saw the helmet being taken off / put back on. Follow the INVENTORY slot chain instead
+	//! (ear-pro -> helmet -> ... up to the character), the same way Phaseline NVG Systems watches its mount.
+	protected void WatchAncestors()
+	{
+		UnwatchAncestors();
+		InventoryItemComponent cur = m_Item;
+		for (int depth = 0; cur && depth < 6; depth++)
 		{
-			m_ParentItem = InventoryItemComponent.Cast(p.FindComponent(InventoryItemComponent));
-			if (m_ParentItem)
-				m_ParentItem.m_OnParentSlotChangedInvoker.Insert(OnParentSlotChanged);
+			InventoryStorageSlot slot = cur.GetParentSlot();
+			if (!slot || !slot.GetStorage())
+				return;
+			IEntity anc = slot.GetStorage().GetOwner();
+			if (!anc || anc.IsDeleted() || ChimeraCharacter.Cast(anc))
+				return;
+			cur = InventoryItemComponent.Cast(anc.FindComponent(InventoryItemComponent));
+			if (!cur)
+				return;
+			cur.m_OnParentSlotChangedInvoker.Insert(OnParentSlotChanged);
+			m_aWatched.Insert(cur);
 		}
+	}
+
+	protected void UnwatchAncestors()
+	{
+		foreach (InventoryItemComponent w : m_aWatched)
+		{
+			if (w)
+				w.m_OnParentSlotChangedInvoker.Remove(OnParentSlotChanged);
+		}
+		m_aWatched.Clear();
 	}
 
 	protected void OnRplState()
@@ -390,6 +456,7 @@ class PLHM_EarProComponent : ScriptComponent
 			return;
 		ApplySideState(-1, GetState(SIDE_L));
 		ApplySideState(1, GetState(SIDE_R));
+		UpdateGuard();
 	}
 
 	protected void ApplySideState(int s, int state)
@@ -422,7 +489,9 @@ class PLHM_EarProComponent : ScriptComponent
 	protected bool BindModel()
 	{
 		IEntity owner = GetOwner();
-		if (!GetWearer())
+		// 1.0.15 fix: NOT only while worn - on a helmet in the arsenal preview, on the ground or just put back on, the
+		// clothing system hands the rigged model the parent's skeleton (no EP_* bones there) and it is not drawn
+		if (!owner || owner.IsDeleted() || !owner.GetVObject())
 			return false;
 		if (EnsureIndependentVisual(owner))
 			m_mRest = null;

@@ -406,6 +406,16 @@ class PLHM_EarProTestEntity : GenericEntity
 			StepPropDiag();
 			return;
 		}
+		if (m_sMode == "swap")
+		{
+			StepSwap();
+			return;
+		}
+		if (m_sMode == "radial")
+		{
+			StepRadial();
+			return;
+		}
 		if (m_bReapply)
 			ApplyProbe(m_iProbeOrder);
 		if (ServeShots() || IsHolding())
@@ -1919,5 +1929,700 @@ class PLHM_EarProTestEntity : GenericEntity
 				return;
 		}
 		m_iStep++;
+	}
+
+	//------------------------------------------------------------------------------------------------ swap (Tyler 2026-11-07 on 1.0.15)
+	// "no picture in the arsenal box" + "unequipping and re-equipping the helmet, it vanishes or doesn't re-equip".
+	// PREVIEWS: 2x2 item previews (arsenal path, ItemPreviewManagerEntity): SF helmet prefab | AMP prefab | world SF helmet
+	// with its ZAP children deleted | world SF helmet + AMP inserted. SWAP: the player wears the SF helmet + AMP, then
+	// drop -> re-equip -> stow in his kit -> re-equip; logs every helmet slot child ([SW]) + shots after each step.
+	static const ResourceName SW_AMP = "{FF1A872BD2B7EBE7}Prefabs/EarPro/OpsCore AMP.et";
+	static const ResourceName SW_ZAP_L = "{87BA64CB1C424505}Prefabs/GMS/ZAP/Fits/SF_Ballistic_left/ZAP_Dynamic.et";
+	static const ResourceName SW_ZAP_R = "{C60EAAFAFDBA4A4B}Prefabs/GMS/ZAP/Fits/SF_Ballistic_right/ZAP_Dynamic.et";
+	static const ResourceName SW_ZAP_B = "{3B5440D5C0BD4018}Prefabs/GMS/ZAP/Fits/SF_Ballistic_back/ZAP_Dynamic.et";
+	static const ResourceName SW_PREVIEW_MANAGER = "{9F18C476AB860F3B}Prefabs/World/Game/ItemPreviewManager.et";
+	protected int m_iSw;
+	protected Widget m_wSwRoot;
+	protected IEntity m_SwHelmet;
+	protected IEntity m_SwEar;
+	protected IEntity m_SwLooseA;
+	protected IEntity m_SwLooseB;
+
+	protected ItemPreviewManagerEntity SwManager()
+	{
+		ChimeraWorld world = GetGame().GetWorld();
+		ItemPreviewManagerEntity m = world.GetItemPreviewManager();
+		if (!m)
+		{
+			Resource r = Resource.Load(SW_PREVIEW_MANAGER);
+			if (r && r.IsValid())
+				GetGame().SpawnEntityPrefabLocal(r, world);
+			m = world.GetItemPreviewManager();
+		}
+		return m;
+	}
+
+	protected ItemPreviewWidget SwCell(int i)
+	{
+		WorkspaceWidget ws = GetGame().GetWorkspace();
+		ItemPreviewWidget w = ItemPreviewWidget.Cast(ws.CreateWidget(GameWidgetType.ItemPreviewWidgetTypeID, WidgetFlags.VISIBLE | WidgetFlags.IGNORE_CURSOR, Color.FromInt(Color.WHITE), 2, m_wSwRoot));
+		if (!w)
+			return null;
+		int row = i / 2;
+		int col = i - row * 2;
+		float x = col * 0.5;
+		float y = row * 0.5;
+		FrameSlot.SetAnchorMin(w, x + 0.01, y + 0.01);
+		FrameSlot.SetAnchorMax(w, x + 0.49, y + 0.49);
+		FrameSlot.SetOffsets(w, 0, 0, 0, 0);
+		return w;
+	}
+
+	protected void SwPreviews()
+	{
+		ItemPreviewManagerEntity m = SwManager();
+		WorkspaceWidget ws = GetGame().GetWorkspace();
+		m_wSwRoot = ws.CreateWidget(WidgetType.FrameWidgetTypeID, WidgetFlags.VISIBLE | WidgetFlags.IGNORE_CURSOR, Color.FromInt(Color.WHITE), 50);
+		FrameSlot.SetAnchorMin(m_wSwRoot, 0, 0);
+		FrameSlot.SetAnchorMax(m_wSwRoot, 1, 1);
+		FrameSlot.SetOffsets(m_wSwRoot, 0, 0, 0, 0);
+		Widget bg = ws.CreateWidget(WidgetType.ImageWidgetTypeID, WidgetFlags.VISIBLE | WidgetFlags.IGNORE_CURSOR | WidgetFlags.STRETCH, Color.FromInt(0xFF464650), 1, m_wSwRoot);
+		FrameSlot.SetAnchorMin(bg, 0, 0);
+		FrameSlot.SetAnchorMax(bg, 1, 1);
+		FrameSlot.SetOffsets(bg, 0, 0, 0, 0);
+		Log(string.Format("[SW] preview manager %1, workspace %2 x %3", m, ws.GetWidth(), ws.GetHeight()));
+		if (!m)
+			return;
+		m.SetPreviewItemFromPrefab(SwCell(0), H_SF, null, true);
+		m.SetPreviewItemFromPrefab(SwCell(1), SW_AMP, null, true);
+		if (m_SwLooseA)
+			m.SetPreviewItem(SwCell(2), m_SwLooseA, null, true);
+		if (m_SwLooseB)
+			m.SetPreviewItem(SwCell(3), m_SwLooseB, null, true);
+	}
+
+	protected void SwTree(string tag, IEntity e, int depth)
+	{
+		if (!e || depth > 4)
+			return;
+		vector mins, maxs;
+		e.GetWorldBounds(mins, maxs);
+		string vobj = "none";
+		if (e.GetVObject())
+			vobj = e.GetVObject().GetResourceName();
+		string pf = "-";
+		if (e.GetPrefabData())
+			pf = e.GetPrefabData().GetPrefabName();
+		int vcf = e.SetVComponentFlags(0);
+		Log(string.Format("[SW] %1 d%2 %3 visible=%4 inherit=%5 size=%6 origin=%7 vobj=%8", tag, depth, pf, (e.GetFlags() & EntityFlags.VISIBLE) != 0,
+			(vcf & VCFlags.INHERIT_PARENT_SKELETON) != 0, maxs - mins, e.GetOrigin(), vobj));
+		IEntity c = e.GetChildren();
+		while (c)
+		{
+			SwTree(tag, c, depth + 1);
+			c = c.GetSibling();
+		}
+	}
+
+	protected void SwDeleteZaps(IEntity helmet)
+	{
+		BaseInventoryStorageComponent st = BaseInventoryStorageComponent.Cast(helmet.FindComponent(ClothNodeStorageComponent));
+		for (int j = 0; st && j < st.GetSlotsCount(); j++)
+		{
+			IEntity a = st.GetSlot(j).GetAttachedEntity();
+			if (a && a.GetPrefabData() && a.GetPrefabData().GetPrefabName().Contains("ZAP"))
+				SCR_EntityHelper.DeleteEntityAndChildren(a);
+		}
+	}
+
+	protected void SwLogWorn(string tag)
+	{
+		IEntity man = m_aMen[0];
+		IEntity worn = Helmet(man);
+		if (!m_SwHelmet)
+		{
+			Log("[SW] " + tag + " no helmet entity");
+			return;
+		}
+		InventoryItemComponent ic = InventoryItemComponent.Cast(m_SwHelmet.FindComponent(InventoryItemComponent));
+		string where = "none";
+		if (ic && ic.GetParentSlot() && ic.GetParentSlot().GetStorage())
+			where = ic.GetParentSlot().GetStorage().GetOwner().ToString() + " " + ic.GetParentSlot().GetStorage().Type().ToString();
+		vector hb = BoneWorld(man, "Head");
+		string hv = "none";
+		if (m_SwHelmet.GetVObject())
+			hv = m_SwHelmet.GetVObject().GetResourceName();
+		Log(string.Format("[SW] %1 HELMET on head=%2 (head slot holds %3) parent=%4 visible=%5 root=%6 storage=%7 dHead=%8 vobj=%9", tag, worn == m_SwHelmet, worn,
+			m_SwHelmet.GetParent(), (m_SwHelmet.GetFlags() & EntityFlags.VISIBLE) != 0, m_SwHelmet.GetRootParent(), where, vector.Distance(m_SwHelmet.GetOrigin(), hb), hv));
+		BaseInventoryStorageComponent st = BaseInventoryStorageComponent.Cast(m_SwHelmet.FindComponent(ClothNodeStorageComponent));
+		for (int j = 0; st && j < st.GetSlotsCount(); j++)
+		{
+			IEntity a = st.GetSlot(j).GetAttachedEntity();
+			if (!a)
+				continue;
+			string vobj = "none";
+			if (a.GetVObject())
+				vobj = a.GetVObject().GetResourceName();
+			int vcf = a.SetVComponentFlags(0);
+			ParametricMaterialInstanceComponent pm = ParametricMaterialInstanceComponent.Cast(a.FindComponent(ParametricMaterialInstanceComponent));
+			int alpha = -1;
+			if (pm)
+				alpha = pm.GetUserAlphaTestParam();
+			vector mins, maxs;
+			a.GetWorldBounds(mins, maxs);
+			bool ep = a.GetAnimation() && a.GetAnimation().GetBoneIndex("EP_Cup_L") != -1;
+			Log(string.Format("[SW] %1   slot %2 %3 parent=%4 visible=%5 alpha=%6 inherit=%7 dHelmet=%8 size=%9", tag, j, a.GetPrefabData().GetPrefabName(), a.GetParent(),
+				(a.GetFlags() & EntityFlags.VISIBLE) != 0, alpha, (vcf & VCFlags.INHERIT_PARENT_SKELETON) != 0, vector.Distance(a.GetOrigin(), m_SwHelmet.GetOrigin()), maxs - mins));
+			Log(string.Format("[SW] %1     vobj=%2 hasEPbones=%3", tag, vobj, ep));
+		}
+	}
+
+	protected void SwShot(string tag)
+	{
+		string f = string.Format("$profile:plhmshots/%1_sw_%2.bmp", m_iSnap.ToString(4), tag);
+		m_iSnap++;
+		Log(string.Format("[SNAP] %1 ok=%2", f, System.MakeScreenshot(f)));
+	}
+
+	protected void SwLookAt(IEntity e)
+	{
+		vector o = e.GetOrigin();
+		Cam(o, o + "0.55 0.45 0.55", 40);
+	}
+
+	protected void StepSwap()
+	{
+		if (IsHolding() || m_iSw == 99)
+			return;
+		IEntity man;
+		if (!m_aMen.IsEmpty())
+			man = m_aMen[0];
+		SCR_InventoryStorageManagerComponent inv;
+		SCR_CharacterInventoryStorageComponent cs;
+		if (man)
+		{
+			inv = SCR_InventoryStorageManagerComponent.Cast(man.FindComponent(SCR_InventoryStorageManagerComponent));
+			cs = SCR_CharacterInventoryStorageComponent.Cast(man.FindComponent(SCR_CharacterInventoryStorageComponent));
+		}
+		switch (m_iSw)
+		{
+			case 0:
+				HoldFor(5, 120);
+				break;
+			case 1:
+			{
+				IEntity pc = null;
+				if (GetGame().GetPlayerController())
+					pc = GetGame().GetPlayerController().GetControlledEntity();
+				if (!pc)
+				{
+					HoldFor(1, 10);
+					return;
+				}
+				m_aMen.Insert(pc);
+				ChimeraCharacter.Cast(pc).GetCharacterController().SetInThirdPersonView(true);
+				// two loose SF helmets away from the player for the entity-based previews
+				m_SwLooseA = Spawn(H_SF, pc.GetOrigin() + "6 0.3 6");
+				m_SwLooseB = Spawn(H_SF, pc.GetOrigin() + "-6 0.3 6");
+				HoldFor(2, 40);
+				break;
+			}
+			case 2:
+			{
+				if (m_SwLooseA)
+					SwDeleteZaps(m_SwLooseA);
+				bool okB = false;
+				BaseInventoryStorageComponent stB;
+				if (m_SwLooseB)
+					stB = BaseInventoryStorageComponent.Cast(m_SwLooseB.FindComponent(ClothNodeStorageComponent));
+				IEntity earB;
+				if (stB)
+					earB = Spawn(SW_AMP, m_SwLooseB.GetOrigin() + "0 1 0");
+				if (earB && inv)
+					okB = inv.TryInsertItemInStorage(earB, stB, -1);
+				Log(string.Format("[SW] loose B + AMP insert -> %1", okB));
+				HoldFor(2, 40);
+				break;
+			}
+			case 3:
+				SwPreviews();
+				HoldFor(4, 90);
+				break;
+			case 4:
+			{
+				SwShot("previews");
+				ItemPreviewManagerEntity pm = SwManager();
+				if (pm)
+				{
+					SwTree("pv_SF", pm.ResolvePreviewEntityForPrefab(H_SF), 0);
+					SwTree("pv_AMP", pm.ResolvePreviewEntityForPrefab(SW_AMP), 0);
+				}
+				SwTree("looseB", m_SwLooseB, 0);
+				HoldFor(1, 20);
+				break;
+			}
+			case 5:
+				if (m_wSwRoot)
+					m_wSwRoot.RemoveFromHierarchy();
+				m_wSwRoot = null;
+				Wear(man, H_SF);
+				HoldFor(1.5, 30);
+				break;
+			case 6:
+				m_SwHelmet = Helmet(man);
+				m_SwEar = InsertIntoHelmet(man, SW_AMP);
+				HoldFor(3, 60);
+				break;
+			case 7:
+				SwLogWorn("1_worn");
+				Aim(man, "left");
+				GetGame().GetCallqueue().CallLater(SwShot, 400, false, "1_worn");
+				HoldFor(1.2, 25);
+				break;
+			case 8:
+				Log(string.Format("[SW] drop helmet -> %1", inv.TryRemoveItemFromStorage(m_SwHelmet, cs)));
+				HoldFor(3, 60);
+				break;
+			case 9:
+				SwLogWorn("2_dropped");
+				Aim(man, "left");
+				GetGame().GetCallqueue().CallLater(SwShot, 400, false, "2_dropped_head");
+				HoldFor(1.2, 25);
+				break;
+			case 10:
+				SwLookAt(m_SwHelmet);
+				GetGame().GetCallqueue().CallLater(SwShot, 400, false, "2_dropped_ground");
+				HoldFor(1.2, 25);
+				break;
+			case 11:
+				Log(string.Format("[SW] re-equip from the ground -> %1", inv.EquipAny(cs, m_SwHelmet)));
+				HoldFor(3, 60);
+				break;
+			case 12:
+				SwLogWorn("3_reworn");
+				Aim(man, "left");
+				GetGame().GetCallqueue().CallLater(SwShot, 400, false, "3_reworn");
+				HoldFor(1.2, 25);
+				break;
+			case 13:
+			{
+				bool ok = inv.TryInsertItem(m_SwHelmet, EStoragePurpose.PURPOSE_DEPOSIT);
+				if (!ok)
+					ok = inv.TryInsertItem(m_SwHelmet, EStoragePurpose.PURPOSE_ANY);
+				Log(string.Format("[SW] stow helmet in the kit -> %1", ok));
+				HoldFor(3, 60);
+				break;
+			}
+			case 14:
+				SwLogWorn("4_stowed");
+				Aim(man, "left");
+				GetGame().GetCallqueue().CallLater(SwShot, 400, false, "4_stowed");
+				HoldFor(1.2, 25);
+				break;
+			case 15:
+				Log(string.Format("[SW] re-equip from the kit -> %1", inv.EquipAny(cs, m_SwHelmet)));
+				HoldFor(3, 60);
+				break;
+			case 16:
+				SwLogWorn("5_reworn");
+				Aim(man, "left");
+				GetGame().GetCallqueue().CallLater(SwShot, 400, false, "5_reworn");
+				HoldFor(1.2, 25);
+				break;
+			case 17:
+				Aim(man, "rear34R");
+				GetGame().GetCallqueue().CallLater(SwShot, 400, false, "5_reworn_rear");
+				HoldFor(1.2, 25);
+				break;
+			case 18:
+			{
+				// stow both cups first: fitting the ZAPs must not drop them back down
+				string why;
+				Log(string.Format("[SW] stow both cups -> %1 (%2)", PLHM_EarProService.ServerRequest(man, 8, 3, why), why));
+				HoldFor(8, 120);
+				break;
+			}
+			case 19:
+				// Tyler: "confirm the zap patches can be added onto the helmet still" - fit all three onto the worn helmet
+				InsertIntoHelmet(man, SW_ZAP_L);
+				InsertIntoHelmet(man, SW_ZAP_R);
+				InsertIntoHelmet(man, SW_ZAP_B);
+				HoldFor(3, 60);
+				break;
+			case 20:
+				SwLogWorn("6_zaps");
+				Aim(man, "left");
+				GetGame().GetCallqueue().CallLater(SwShot, 400, false, "6_zaps_left");
+				HoldFor(1.2, 25);
+				break;
+			case 21:
+				Aim(man, "right");
+				GetGame().GetCallqueue().CallLater(SwShot, 400, false, "6_zaps_right");
+				HoldFor(1.2, 25);
+				break;
+			case 22:
+				Aim(man, "rear");
+				GetGame().GetCallqueue().CallLater(SwShot, 400, false, "6_zaps_rear");
+				HoldFor(1.2, 25);
+				break;
+			case 23:
+			{
+				// inventory picture of a loose helmet with the three ZAPs fitted (cell 3 = it, cell 2 = loose helmet + AMP)
+				IEntity looseC = Spawn(H_SF, man.GetOrigin() + "6 0.3 -6");
+				BaseInventoryStorageComponent stC = BaseInventoryStorageComponent.Cast(looseC.FindComponent(ClothNodeStorageComponent));
+				foreach (ResourceName z : {SW_ZAP_L, SW_ZAP_R, SW_ZAP_B})
+				{
+					IEntity ze = Spawn(z, looseC.GetOrigin() + "0 1 0");
+					Log(string.Format("[SW] loose C + %1 -> %2", z, inv.TryInsertItemInStorage(ze, stC, -1)));
+				}
+				m_SwLooseA = m_SwLooseB;
+				m_SwLooseB = looseC;
+				HoldFor(2, 40);
+				break;
+			}
+			case 24:
+				SwPreviews();
+				HoldFor(4, 90);
+				break;
+			case 25:
+				SwShot("7_previews_zaps");
+				SwTree("looseC", m_SwLooseB, 0);
+				if (m_wSwRoot)
+					m_wSwRoot.RemoveFromHierarchy();
+				m_wSwRoot = null;
+				HoldFor(1, 20);
+				break;
+			default:
+				Log("DONE");
+				m_iSw = 99;
+				return;
+		}
+		m_iSw++;
+	}
+
+	//------------------------------------------------------------------------------------------------ radial
+	// -plhmMode radial : Tyler 11-07 "Radial menu wasn't working also needs to be compatible with console".
+	// The local player wears the SF helmet + AMP. Logs the PLHM_* bindings (keyboard + gamepad) + engine conflicts,
+	// opens the ear-pro radial through the real action (SetActionValue on PLHM_EarProMenu, hook fallback logged),
+	// keyboard hold mode, then gamepad mode (right stick RadialX2/Y2 up, RadialConfirm), checks both cups stow, the
+	// toggle close, a second controller taking the shared menu and B (RadialBack) closing it. [RD] lines.
+	protected int m_iRd;
+	protected string m_sRdPress;
+	protected int m_iRdPress;
+	protected bool m_bRdStick;
+	protected float m_fRdX;
+	protected float m_fRdY;
+	protected ref PLHM_TestOtherRadial m_RdOther;
+
+	protected SCR_PlayerController RdPC()
+	{
+		return SCR_PlayerController.Cast(GetGame().GetPlayerController());
+	}
+
+	protected void RdBindings(string action, string kbPreset, string gpPreset)
+	{
+		InputBinding b = GetGame().GetInputManager().CreateUserBinding();
+		if (!b)
+		{
+			Log("[RD] no InputBinding");
+			return;
+		}
+		array<string> kb = {};
+		array<string> gp = {};
+		b.GetBindings(action, kb, EInputDeviceType.KEYBOARD, kbPreset, false);
+		b.GetBindings(action, gp, EInputDeviceType.GAMEPAD, gpPreset, false);
+		string sk;
+		foreach (string s1 : kb)
+			sk += s1 + " ; ";
+		string sg;
+		foreach (string s2 : gp)
+			sg += s2 + " ; ";
+		Log(string.Format("[RD] bind %1 keyboard(%2)=[%3] gamepad(%4)=[%5]", action, kbPreset, sk, gpPreset, sg));
+		array<int> idx = {};
+		array<string> acts = {};
+		array<string> pre = {};
+		bool c = b.GetConflicts(action, idx, acts, pre, EInputDeviceType.GAMEPAD, gpPreset);
+		string sc;
+		for (int i = 0; i < acts.Count(); i++)
+			sc += acts[i] + "/" + pre[i] + " ; ";
+		Log(string.Format("[RD] gamepad conflicts %1 -> %2 [%3]", action, c, sc));
+		idx.Clear();
+		acts.Clear();
+		pre.Clear();
+		c = b.GetConflicts(action, idx, acts, pre, EInputDeviceType.KEYBOARD, kbPreset);
+		sc = "";
+		for (int j = 0; j < acts.Count(); j++)
+			sc += acts[j] + "/" + pre[j] + " ; ";
+		Log(string.Format("[RD] keyboard conflicts %1 -> %2 [%3]", action, c, sc));
+	}
+
+	protected void RdState(string tag)
+	{
+		SCR_RadialMenu m = SCR_RadialMenu.GlobalRadialMenu();
+		SCR_PlayerController pc = RdPC();
+		PLHM_EarProRadialController r;
+		if (pc)
+			r = pc.PLHM_Test_Radial();
+		if (!m)
+		{
+			Log("[RD] " + tag + " no global radial menu");
+			return;
+		}
+		string ids;
+		array<ref SCR_SelectionMenuEntry> es = m.GetEntries();
+		foreach (SCR_SelectionMenuEntry e : es)
+			ids += e.GetId() + " ";
+		string ctl = "null";
+		if (m.GetControllerInputs())
+			ctl = m.GetControllerInputs().Type().ToString();
+		string sel = "none";
+		if (m.GetSelectionEntry())
+			sel = m.GetSelectionEntry().GetId();
+		bool has;
+		bool hold;
+		if (r)
+		{
+			has = r.HasControl();
+			hold = r.GetControls().m_bCloseOnReleaseOpen;
+		}
+		Log(string.Format("[RD] %1 open=%2 ours=%3 holdMode=%4 inputs=%5 n=%6 [%7] sel=%8 kbm=%9", tag, m.IsOpened(), has, hold, ctl,
+			m.GetEntryCount(), ids, sel, GetGame().GetInputManager().IsUsingMouseAndKeyboard()));
+		int l = -1;
+		int rr = -1;
+		PLHM_EarProComponent ep;
+		if (!m_aMen.IsEmpty())
+			ep = PLHM_EarProService.FindEarPro(m_aMen[0]);
+		if (ep)
+		{
+			l = ep.GetState(PLHM_EarProComponent.SIDE_L);
+			rr = ep.GetState(PLHM_EarProComponent.SIDE_R);
+		}
+		Log(string.Format("[RD] %1 cups L=%2 R=%3 (0 deployed, 1 vented, 2 stowed) ep=%4", tag, l, rr, ep));
+	}
+
+	protected void RdPress(string action, int frames)
+	{
+		m_sRdPress = action;
+		m_iRdPress = frames;
+	}
+
+	protected bool RdOpen()
+	{
+		SCR_RadialMenu m = SCR_RadialMenu.GlobalRadialMenu();
+		return m && m.IsOpened();
+	}
+
+	protected void StepRadial()
+	{
+		InputManager im = GetGame().GetInputManager();
+		if (m_iRdPress > 0)
+		{
+			im.SetActionValue(m_sRdPress, 1);
+			m_iRdPress--;
+		}
+		if (m_bRdStick)
+		{
+			im.SetActionValue("RadialX2", m_fRdX);
+			im.SetActionValue("RadialY2", m_fRdY);
+		}
+		if (IsHolding() || m_iRd == 99)
+			return;
+		IEntity man;
+		if (!m_aMen.IsEmpty())
+			man = m_aMen[0];
+		SCR_PlayerController pc = RdPC();
+		SCR_RadialMenu menu = SCR_RadialMenu.GlobalRadialMenu();
+		switch (m_iRd)
+		{
+			case 0:
+				HoldFor(5, 120);
+				break;
+			case 1:
+			{
+				IEntity pe = null;
+				if (pc)
+					pe = pc.GetControlledEntity();
+				if (!pe)
+				{
+					HoldFor(1, 10);
+					return;
+				}
+				m_aMen.Insert(pe);
+				ChimeraCharacter.Cast(pe).GetCharacterController().SetInThirdPersonView(true);
+				Log("[RD] wear SF helmet -> " + Wear(pe, H_SF).ToString());
+				HoldFor(1.5, 30);
+				break;
+			}
+			case 2:
+				m_SwHelmet = Helmet(man);
+				m_SwEar = InsertIntoHelmet(man, SW_AMP);
+				Log(string.Format("[RD] helmet %1, AMP %2", m_SwHelmet, m_SwEar));
+				HoldFor(3, 60);
+				break;
+			case 3:
+				RdBindings("PLHM_EarProMenu", "hold", "gamepad:hold");
+				RdBindings("PLHM_EarProStow", "click", "gamepad:click");
+				RdBindings("PLHM_EarProVent", "click", "gamepad:click");
+				RdBindings("VNVS_RadialMenu", "click", "gamepad:click");
+				RdState("0_start");
+				HoldFor(0.5, 10);
+				break;
+			case 4:
+				// KEYBOARD: hold the radial key (PLHM_EarProMenu = 1 every frame)
+				Log("[RD] set device keyboard -> " + im.SetLastUsedInputDevice(EInputDeviceType.KEYBOARD).ToString());
+				RdPress("PLHM_EarProMenu", 200);
+				HoldFor(0.8, 20);
+				break;
+			case 5:
+				RdState("1_kb_held");
+				if (!RdOpen())
+				{
+					Log("[RD] kb: SetActionValue did not open it -> hook (same handler as the key)");
+					pc.PLHM_Test_MenuKey();
+				}
+				HoldFor(0.6, 12);
+				break;
+			case 6:
+				RdState("1b_kb_open");
+				GetGame().GetCallqueue().CallLater(SwShot, 200, false, "rd_1_kb_open");
+				HoldFor(0.8, 16);
+				break;
+			case 7:
+				// release the key
+				m_iRdPress = 0;
+				HoldFor(0.5, 10);
+				break;
+			case 8:
+				RdState("2_kb_released");
+				if (RdOpen())
+				{
+					Log("[RD] kb: still open after release -> Close() (= what the release listener does)");
+					menu.Close();
+				}
+				HoldFor(0.5, 10);
+				break;
+			case 9:
+				// GAMEPAD (console): LB + L3 = one DOWN of PLHM_EarProMenu, menu stays open (toggle)
+				Log("[RD] set device gamepad -> " + im.SetLastUsedInputDevice(EInputDeviceType.GAMEPAD).ToString());
+				RdPress("PLHM_EarProMenu", 3);
+				HoldFor(0.7, 15);
+				break;
+			case 10:
+				RdState("3_pad_pressed");
+				if (!RdOpen())
+				{
+					Log("[RD] pad: SetActionValue did not open it -> hook");
+					pc.PLHM_Test_MenuKey();
+				}
+				// right stick straight up = entry 0
+				m_fRdX = 0;
+				m_fRdY = 1;
+				m_bRdStick = true;
+				HoldFor(0.8, 20);
+				break;
+			case 11:
+				RdState("4_pad_stick_up");
+				GetGame().GetCallqueue().CallLater(SwShot, 100, false, "rd_2_pad_selected");
+				HoldFor(0.6, 12);
+				break;
+			case 12:
+				// RT = RadialConfirm
+				RdPress("RadialConfirm", 3);
+				HoldFor(0.6, 12);
+				break;
+			case 13:
+			{
+				RdState("5_pad_confirmed");
+				m_bRdStick = false;
+				if (RdOpen())
+				{
+					SCR_SelectionMenuEntry pick = menu.GetSelectionEntry();
+					if (!pick && menu.GetEntryCount() > 0)
+						pick = menu.GetEntries()[0];
+					if (pick)
+					{
+						Log("[RD] pad: still open after RadialConfirm -> PerformEntry(" + pick.GetId() + ")");
+						menu.PerformEntry(pick);
+					}
+				}
+				HoldFor(9, 200);
+				break;
+			}
+			case 14:
+				// player camera only: a script camera (Aim) stops the character input contexts, so the
+				// re-open / toggle-close presses below would never reach PLHM_EarProMenu
+				RdState("6_after_anim");
+				GetGame().GetCallqueue().CallLater(SwShot, 100, false, "rd_3_stowed");
+				HoldFor(1.2, 25);
+				break;
+			case 15:
+				RdPress("PLHM_EarProMenu", 3);
+				HoldFor(0.7, 15);
+				break;
+			case 16:
+				RdState("7_pad_reopen");
+				if (!RdOpen())
+				{
+					Log("[RD] pad reopen: hook");
+					pc.PLHM_Test_MenuKey();
+				}
+				HoldFor(0.4, 8);
+				break;
+			case 17:
+				RdState("7b_pad_open_again");
+				GetGame().GetCallqueue().CallLater(SwShot, 100, false, "rd_4_pad_reopen");
+				// same combo again closes it
+				RdPress("PLHM_EarProMenu", 3);
+				HoldFor(0.7, 15);
+				break;
+			case 18:
+				RdState("8_pad_toggle_closed");
+				if (RdOpen())
+				{
+					Log("[RD] pad toggle: still open -> hook (second press)");
+					pc.PLHM_Test_MenuKey();
+				}
+				HoldFor(0.5, 10);
+				break;
+			case 19:
+				pc.PLHM_Test_MenuKey();
+				HoldFor(0.5, 10);
+				break;
+			case 20:
+				RdState("9_ours_open");
+				// another mod / vanilla menu takes the shared radial while ours is open (1.0.15 threw here)
+				m_RdOther = new PLHM_TestOtherRadial();
+				m_RdOther.Control(man);
+				HoldFor(0.5, 10);
+				break;
+			case 21:
+				RdState("10_other_took_menu");
+				pc.PLHM_Test_MenuKey();
+				HoldFor(0.5, 10);
+				break;
+			case 22:
+				RdState("11_ours_back");
+				// B = RadialBack closes it
+				RdPress("RadialBack", 3);
+				HoldFor(0.6, 12);
+				break;
+			case 23:
+				RdState("12_after_back");
+				if (RdOpen())
+					menu.Close();
+				im.SetLastUsedInputDevice(EInputDeviceType.KEYBOARD);
+				HoldFor(0.5, 10);
+				break;
+			case 24:
+				Aim(man, "left");
+				GetGame().GetCallqueue().CallLater(SwShot, 400, false, "rd_5_stowed_left");
+				HoldFor(1.2, 25);
+				break;
+			default:
+				Log("DONE");
+				m_iRd = 99;
+				return;
+		}
+		m_iRd++;
 	}
 }
